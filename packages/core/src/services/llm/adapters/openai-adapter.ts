@@ -908,6 +908,42 @@ export class OpenAIAdapter extends AbstractTextProviderAdapter {
     return normalizeCustomRequestHeaders(config.connectionConfig?.customHeaders as any)
   }
 
+  /**
+   * OpenAI SDK drops query parameters when it resolves a relative endpoint
+   * against a base URL. Re-apply parameters from custom compatible endpoints
+   * at the transport boundary, without changing standard provider requests.
+   */
+  private appendCustomBaseURLSearchParams(
+    input: RequestInfo | URL,
+    baseURL: string
+  ): RequestInfo | URL {
+    let baseURLSearchParams: URLSearchParams
+    try {
+      baseURLSearchParams = new URL(baseURL).searchParams
+    } catch {
+      return input
+    }
+
+    if ([...baseURLSearchParams].length === 0) {
+      return input
+    }
+
+    try {
+      const requestURL = this.resolveRequestURL(
+        input,
+        typeof window !== 'undefined' ? window.location.href : baseURL
+      )
+      for (const [key, value] of baseURLSearchParams) {
+        if (!requestURL.searchParams.has(key)) {
+          requestURL.searchParams.append(key, value)
+        }
+      }
+      return requestURL
+    } catch {
+      return input
+    }
+  }
+
   // ===== SDK实例创建（从service.ts迁移） =====
 
   /**
@@ -928,6 +964,32 @@ export class OpenAIAdapter extends AbstractTextProviderAdapter {
     let processedBaseURL = config.connectionConfig.baseURL || this.getProvider().defaultBaseURL
     if (processedBaseURL?.endsWith('/chat/completions')) {
       processedBaseURL = processedBaseURL.slice(0, -'/chat/completions'.length)
+    }
+    const preserveCustomBaseURLSearchParams =
+      this.getProvider().id === 'openai-compatible' ||
+      config.providerMeta?.id === 'openai-compatible'
+    const customBaseURLWithSearch = processedBaseURL
+    const customBaseURLHasSearchParams = (() => {
+      if (!preserveCustomBaseURLSearchParams) return false
+      try {
+        return new URL(customBaseURLWithSearch).search.length > 0
+      } catch {
+        return false
+      }
+    })()
+
+    // The SDK treats a query-bearing base URL as a path during endpoint
+    // resolution. Give it a query-free base URL and restore the query in fetch.
+    if (preserveCustomBaseURLSearchParams) {
+      try {
+        const baseURL = new URL(processedBaseURL)
+        if (baseURL.search) {
+          baseURL.search = ''
+          processedBaseURL = baseURL.toString()
+        }
+      } catch {
+        // Keep the existing URL validation and error behavior in the SDK.
+      }
     }
 
     // 创建OpenAI实例配置
@@ -955,18 +1017,21 @@ export class OpenAIAdapter extends AbstractTextProviderAdapter {
     const runtimeFetch =
       typeof globalThis.fetch === 'function' ? globalThis.fetch.bind(globalThis) : undefined
 
-    if (runtimeFetch && (!hasApiKey || typeof window !== 'undefined')) {
+    if (runtimeFetch && (!hasApiKey || typeof window !== 'undefined' || customBaseURLHasSearchParams)) {
       sdkConfig.fetch = (input: RequestInfo | URL, init?: RequestInit) => {
+        const requestInput = customBaseURLHasSearchParams
+          ? this.appendCustomBaseURLSearchParams(input, customBaseURLWithSearch)
+          : input
         let headers = init?.headers
 
         if (!hasApiKey) {
           headers = this.stripAuthorizationHeader(headers)
         }
 
-        if (typeof window !== 'undefined' && this.shouldForceCrossOriginCredentialOmit(input)) {
+        if (typeof window !== 'undefined' && this.shouldForceCrossOriginCredentialOmit(requestInput)) {
           const sanitizedHeaders = this.sanitizeCrossOriginHeaders(headers)
 
-          return runtimeFetch(input, {
+          return runtimeFetch(requestInput, {
             ...(init ?? {}),
             ...(sanitizedHeaders ? { headers: sanitizedHeaders } : {}),
             mode: init?.mode ?? 'cors',
@@ -975,13 +1040,13 @@ export class OpenAIAdapter extends AbstractTextProviderAdapter {
         }
 
         if (headers !== init?.headers) {
-          return runtimeFetch(input, {
+          return runtimeFetch(requestInput, {
             ...(init ?? {}),
             ...(headers ? { headers } : {})
           })
         }
 
-        return runtimeFetch(input, init)
+        return runtimeFetch(requestInput, init)
       }
     }
 

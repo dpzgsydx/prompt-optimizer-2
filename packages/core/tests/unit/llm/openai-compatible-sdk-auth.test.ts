@@ -36,4 +36,28 @@ describe('OpenAI-compatible authentication with the real SDK', () => {
       expect(config.connectionConfig.apiKey).toBe(apiKey)
     },
   )
+
+  it('preserves query parameters from custom compatible base URLs', async () => {
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(new Response(JSON.stringify({
+      id: 'chatcmpl-query', object: 'chat.completion', created: 1, model: 'local-model',
+      choices: [{ index: 0, message: { role: 'assistant', content: 'connected' }, finish_reason: 'stop' }],
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    vi.stubGlobal('fetch', transport)
+    const adapter = new OpenAICompatibleAdapter()
+    const config: TextModelConfig = {
+      id: 'query-test', name: 'Query test', enabled: true,
+      providerMeta: adapter.getProvider(), modelMeta: adapter.buildDefaultModel('local-model'),
+      connectionConfig: {
+        baseURL: 'https://gateway.example.test/v1?route=fixture',
+        apiKey: 'configured',
+        requestStyle: 'chat_completions'
+      },
+      paramOverrides: {}
+    }
+
+    await expect(adapter.sendMessage([{ role: 'user', content: 'hi' }], config)).resolves.toMatchObject({ content: 'connected' })
+
+    const [url] = transport.mock.calls[0]
+    expect(String(url)).toBe('https://gateway.example.test/v1/chat/completions?route=fixture')
+  })
 })
